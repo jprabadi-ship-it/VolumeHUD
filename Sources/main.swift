@@ -281,16 +281,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func updateIcon(_ s: VolumeState) {
         let lit = s.volume <= 0 ? 0 : min(statusIconBars, max(1, Int((s.volume * Float(statusIconBars) - 0.001).rounded(.up))))
         let muted = s.muted || !s.adjustable
+        // 読み上げ用の値は、棒の本数が変わらなくても毎回いまの値にする
+        item.button?.setAccessibilityValue(muted ? "消音" : "音量 \(Int((s.volume * 100).rounded()))%")
         if let cur = iconState, cur.lit == lit, cur.muted == muted { return }
         iconState = (lit, muted)
         item.button?.image = makeStatusIcon(lit: lit, muted: muted)
-        item.button?.setAccessibilityValue(muted ? "消音" : "音量 \(Int((s.volume * 100).rounded()))%")
     }
 
     private func present(_ s: VolumeState) {
         lastShown = s
         updateIcon(s)
-        show(HUDContent(kind: .volume, title: s.deviceName, value: s.volume, muted: s.muted, adjustable: s.adjustable))
+        let content = HUDContent(kind: .volume, title: s.deviceName, value: s.volume, muted: s.muted, adjustable: s.adjustable)
+        // 確かめる用: `defaults write com.gigowat.volumehud debugLog -bool true` のときだけ、出した数字を記録する
+        if defaults.bool(forKey: "debugLog") { log("表示した音量 \(content.percent)%\(s.muted ? "（消音）" : "")") }
+        show(content)
     }
 
     private func show(_ c: HUDContent) {

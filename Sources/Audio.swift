@@ -17,11 +17,16 @@ final class AudioOutput {
     private lazy var block: AudioObjectPropertyListenerBlock = { [weak self] _, _ in self?.onChange?() }
     /// ミュートの項目を持たない出力で、ミュート前の音量を覚えておく
     private var softMuteRestore: Float?
+    /// キーで合わせた「ねらいの音量」（表示に使う）と、そのとき機器が返した値。
+    /// 機器は音量を自分の刻み（Shanling UA4 は 0.5dB）に丸めるので、0.53 と書いても 0.5248 が返る。
+    /// 表示は機器の値ではなく、ねらいの値で出す。機器の値がほかから変わったら、ねらいは捨てる
+    private var intended: (device: AudioObjectID, value: Float, readback: Float)?
 
     init() {
         var a = Self.addr(kAudioHardwarePropertyDefaultOutputDevice, kAudioObjectPropertyScopeGlobal)
         AudioObjectAddPropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject), &a, .main) { [weak self] _, _ in
             self?.softMuteRestore = nil
+            self?.intended = nil
             self?.rewatch()
             self?.onChange?()
         }
@@ -32,10 +37,18 @@ final class AudioOutput {
 
     func state() -> VolumeState {
         let dev = device()
-        let vol = readVolume(dev) ?? 0
+        let vol = displayedVolume(dev, actual: readVolume(dev) ?? 0)
         let muted = readMute(dev) ?? (softMuteRestore != nil && vol == 0)
         return VolumeState(deviceName: name(dev), volume: vol, muted: muted,
                            adjustable: !settableVolumeElements(dev).isEmpty)
+    }
+
+    /// 表示に使う音量。キーで合わせた直後から機器の値が動いていなければ、ねらいの値を返す
+    private func displayedVolume(_ dev: AudioObjectID, actual: Float) -> Float {
+        guard let i = intended, i.device == dev else { return actual }
+        if abs(actual - i.readback) < 0.0005 { return i.value }
+        intended = nil   // ほか（コントロールセンターなど）で変えられた
+        return actual
     }
 
     // MARK: 操作
@@ -44,15 +57,28 @@ final class AudioOutput {
     func step(up: Bool, steps: Float) {
         let dev = device()
         guard !settableVolumeElements(dev).isEmpty else { return }
-        var cur = readVolume(dev) ?? 0
+        let actual = readVolume(dev) ?? 0
+        var cur = displayedVolume(dev, actual: actual)
         if let restore = softMuteRestore, cur == 0 { cur = restore }
         softMuteRestore = nil
         if readMute(dev) == true { setMute(dev, false) }
-        // 刻みの途中にいるときは、押した方向の次の刻みへそろえる。
-        // 機器が書いた値をわずかに丸めて返すことがあるので（0.73 → 0.7295 など）、刻みの3割までは
-        // 「その刻みにいる」とみなす。小さな余裕だと、1%刻みで同じ値を書き続けて止まってしまう
-        let n = up ? (cur * steps + 0.3).rounded(.down) + 1 : (cur * steps - 0.3).rounded(.up) - 1
-        setVolume(dev, min(max(n / steps, 0), 1))
+        // 次の刻みを決める。ねらいの値があればそれは刻みにのっているのでそのまま、
+        // 機器の値から始めるときは、丸めを見込んで「いちばん近い刻み」にそろえてから1つ進める
+        let base = (cur * steps).rounded()
+        let n = min(max(up ? base + 1 : base - 1, 0), steps)
+        let target = n / steps
+        setVolume(dev, target)
+        var readback = readVolume(dev) ?? target
+        // 機器の刻みが粗いと、書いても値が変わらないことがある（0.52 も 0.53 も 0.5248 になる）。
+        // そのときは押した向きに少しずつ足して、機器の次の刻みまで動かす。表示はねらいの値のまま
+        if (up && readback <= actual + 0.0001 && target > actual) || (!up && readback >= actual - 0.0001 && target < actual) {
+            for extra in [Float(0.003), 0.006, 0.01, 0.015] {
+                setVolume(dev, min(max(target + (up ? extra : -extra), 0), 1))
+                readback = readVolume(dev) ?? readback
+                if up ? readback > actual + 0.0001 : readback < actual - 0.0001 { break }
+            }
+        }
+        intended = (dev, target, readback)
     }
 
     func toggleMute() {
@@ -64,8 +90,10 @@ final class AudioOutput {
         if let restore = softMuteRestore, cur == 0 {
             softMuteRestore = nil
             setVolume(dev, restore)
+            intended = (dev, restore, readVolume(dev) ?? restore)
         } else if cur > 0 {
-            softMuteRestore = cur
+            softMuteRestore = displayedVolume(dev, actual: cur)
+            intended = nil
             setVolume(dev, 0)
         }
     }
