@@ -500,7 +500,8 @@ final class PanelView: NSView, HUDSkinView {
         let W = bounds.width, H = bounds.height
         let isVolume = content.kind == .volume
         let orange = rgb(0xFF9B1A), red = rgb(0xFF2D1F)
-        let danger = content.adjustable && (content.muted || (isVolume && content.value >= 0.8))
+        // 80%までは正常、81%から警告（本人の希望。80%ちょうどで赤くしない）
+        let danger = content.adjustable && (content.muted || (isVolume && content.percent > 80))
         let main = danger ? red : orange
         let mincho = { (size: CGFloat) in NSFont(name: "HiraMinProN-W6", size: size) ?? .boldSystemFont(ofSize: size) }
 
