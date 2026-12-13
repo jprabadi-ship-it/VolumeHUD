@@ -130,6 +130,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var trustedFailures = 0
     private var tapSource: CFRunLoopSource?
     private var retapWork: [DispatchWorkItem] = []
+    private var retakes: [Date] = []
+    private var orderPausedUntil = Date.distantPast
     private var iconState: (lit: Int, muted: Bool)?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -198,6 +200,41 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         // ログイン直後は、通知に出ない常駐プログラムが後から動き出すこともあるので、念のため
         scheduleRetap("起動後の念押し", delays: [20, 60])
+        // 起動もスリープもなしに、ほかのアプリが受け取りを作り直して前に出ることがある
+        // （2026-12-14 に BetterDisplay で実際に起きた）。順番そのものを見張る
+        let t = Timer(timeInterval: 2, repeats: true) { [weak self] _ in self?.checkTapOrder() }
+        t.tolerance = 0.5
+        RunLoop.main.add(t, forMode: .common)
+    }
+
+    /// ほかのアプリに先を越されていたら、先頭を取り返す。
+    /// 相手も同じように取り返してくるときは、1分に5回で10分休む（取り合いを続けない）
+    private func checkTapOrder() {
+        let now = Date()
+        guard tap != nil, now >= orderPausedUntil, let rival = tapAhead() else { return }
+        let name = NSRunningApplication(processIdentifier: rival)?.localizedName ?? "pid \(rival)"
+        retakes = retakes.filter { now.timeIntervalSince($0) < 60 } + [now]
+        guard retakes.count <= 5 else {
+            orderPausedUntil = now.addingTimeInterval(600)
+            retakes = []
+            log("\(name) と受け取りの取り合いになっているので、10分休みます")
+            return
+        }
+        log(installTap() ? "\(name) が先に受け取っていたので、先頭を取り返しました" : "\(name) が先に受け取っていますが、取り返せませんでした")
+    }
+
+    /// 自分より先に音量キーを受け取り、止めることができるアプリ（一覧は新しく作った順。先頭に割り込む受け取りなら、受け取る順と同じ）
+    private func tapAhead() -> pid_t? {
+        var count: UInt32 = 0
+        guard CGGetEventTapList(0, nil, &count) == .success, count > 0 else { return nil }
+        var list = [CGEventTapInformation](repeating: CGEventTapInformation(), count: Int(count))
+        guard CGGetEventTapList(count, &list, &count) == .success else { return nil }
+        let keys = list.prefix(Int(count)).filter {
+            $0.enabled && $0.tapPoint == .cgSessionEventTap && $0.options == .defaultTap && $0.eventsOfInterest & (1 << 14) != 0
+        }
+        guard let first = keys.first, first.tappingProcess != getpid(),
+              keys.contains(where: { $0.tappingProcess == getpid() }) else { return nil }
+        return first.tappingProcess
     }
 
     private func scheduleRetap(_ reason: String, delays: [TimeInterval] = [3, 15]) {
