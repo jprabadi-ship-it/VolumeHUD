@@ -607,13 +607,16 @@ final class PanelView: NSView, HUDSkinView {
 
 /// 決めた画面の決めた位置に表示を出し、少しして消える
 final class HUD {
-    private let panel: NSPanel
+    private var panel = HUD.makePanel()
+    /// 表示中か（消え始めてから消えきるまでも含む）
+    private var showing = false
     private var skin: HUDSkin?
     private var view: HUDSkinView?
     private var hideTimer: Timer?
+    private var checkWork: DispatchWorkItem?
 
-    init() {
-        panel = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 240, height: 240),
+    private static func makePanel() -> NSPanel {
+        let panel = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 240, height: 240),
                         styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
         panel.isOpaque = false
         panel.backgroundColor = .clear
@@ -624,10 +627,51 @@ final class HUD {
         // フルスクリーンのアプリやほかの最前面の窓より上に出す
         panel.level = NSWindow.Level(rawValue: Int(CGShieldingWindowLevel()) + 1)
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
+        return panel
+    }
+
+    /// 窓だけを新しくする（中身の絵はそのまま移す）
+    private func replacePanel() {
+        let frame = panel.frame
+        panel.contentView = nil
+        panel.close()
+        panel = HUD.makePanel()
+        panel.setFrame(frame, display: false)
+        if let view { panel.contentView = view }
+    }
+
+    /// 出した窓が本当に画面に出ているかを macOS に聞く。出ていなければ1回だけ窓を作り直し、結果を記録する
+    private func scheduleCheck() {
+        checkWork?.cancel()
+        let w = DispatchWorkItem { [weak self] in
+            guard let self, self.showing, !self.isOnScreen else { return }
+            self.replacePanel()
+            self.panel.alphaValue = 1
+            self.panel.orderFrontRegardless()
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) {
+                log("表示が画面に出ていなかったので窓を作り直しました（\(self.isOnScreen ? "出ました" : "まだ出ていません")）")
+            }
+        }
+        checkWork = w
+        // macOS の答えは実際の出入りより約0.3秒遅れるので、それより後に見る
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.4, execute: w)
+    }
+
+    private var isOnScreen: Bool {
+        let id = CGWindowID(panel.windowNumber)
+        let info = CGWindowListCopyWindowInfo([.optionIncludingWindow], id) as? [[String: Any]]
+        return info?.first?[kCGWindowIsOnscreen as String] as? Bool ?? false
     }
 
     func show(_ c: HUDContent, on screen: NSScreen, at position: HUDPosition, skin newSkin: HUDSkin) {
         let size = newSkin.size
+        // 出すたびに窓を作り直す。使い回すと、何かのきっかけで（未特定。Dock の起動し直しでは起きない）「すべてのデスクトップに出る」設定が外れ、
+        // 1つのデスクトップに固定されて見えなくなることがある（2026-12-13 に実際に起きた）
+        if !showing {
+            replacePanel()
+            showing = true
+            scheduleCheck()
+        }
         if skin != newSkin || view == nil {
             skin = newSkin
             let v = newSkin.makeView()
@@ -656,7 +700,10 @@ final class HUD {
                 ctx.duration = 0.3
                 self.panel.animator().alphaValue = 0
             }, completionHandler: {
-                if self.panel.alphaValue == 0 { self.panel.orderOut(nil) }
+                if self.panel.alphaValue == 0 {
+                    self.panel.orderOut(nil)
+                    self.showing = false
+                }
             })
         }
     }
