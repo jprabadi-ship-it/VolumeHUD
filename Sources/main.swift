@@ -119,6 +119,7 @@ func makeStatusIcon(lit: Int = 3, muted: Bool = false) -> NSImage {
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     var tap: CFMachPort?
     private let audio = AudioOutput()
+    private lazy var dial = DialInput()
     private let hud = HUD()
     private let brightness = BrightnessControl()
     /// 明るさキーを受け取るか（設定がオンで、BetterDisplay が動いているとき）
@@ -133,9 +134,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var retakes: [Date] = []
     private var orderPausedUntil = Date.distantPast
     private var iconState: (lit: Int, muted: Bool)?
+    /// 最後に表示した音量の数字と、その出力先（数字を1つずつ進めるのに使う）
+    private var shownPercent: Int?
+    private var shownDevice = ""
+    private var tickTimer: Timer?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        defaults.register(defaults: ["brightnessKeys": true, "volumeSteps": 100, "checkUpdates": true])
+        defaults.register(defaults: ["dialAsOnePercent": true, "brightnessKeys": true, "volumeSteps": 100, "checkUpdates": true])
         item.button?.image = makeStatusIcon()
         item.button?.setAccessibilityLabel("VolumeHUD")
         brightness.onAvailabilityChange = { [weak self] in self?.updateBrightnessActive() }
@@ -145,6 +150,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         item.menu = menu
 
         audio.onChange = { [weak self] in self?.externalChange() }
+        if defaults.bool(forKey: "dialAsOnePercent") { _ = dial }
         lastShown = audio.state()
         updateIcon(audio.state())
 
@@ -308,6 +314,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     /// キー以外（コントロールセンターやほかのアプリ）で音量が変わったとき
     private func externalChange() {
+        // ダイヤル（Ulanzi など）は音量を 1/64 ずつ直接動かす。その1目盛りを1%に置き換えて、
+        // メーターの数字が1目盛りごとに必ず1つずつ進むようにする（2026-12-23 本人の希望）
+        if defaults.bool(forKey: "dialAsOnePercent") { audio.absorbCoarseStep(direction: dial.take()) }
         let s = audio.state()
         updateIcon(s)
         guard s != lastShown else { return }
@@ -328,10 +337,43 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func present(_ s: VolumeState) {
         lastShown = s
         updateIcon(s)
+        tickTimer?.invalidate()
+        tickTimer = nil
         let content = HUDContent(kind: .volume, title: s.deviceName, value: s.volume, muted: s.muted, adjustable: s.adjustable)
+        // 表示の数字は、どう変えても1つずつ進める。出力先によっては音量を粗くしか持てず
+        // （SoundSource の出力は 1/64 ≒ 1.6% 刻み）、キー以外で変えると 80→81→83 と飛ぶため。
+        // 大きく動いたときは、途中の数字を1つずつ目で追える間隔（1%あたり0.1秒）で出してから止める。
+        // 0.03秒だと速すぎて、1.56%刻みの出力では「2つ飛んだ」としか見えなかった（2026-12-23 本人の指摘）
+        if let from = shownPercent, shownDevice == s.deviceName, !s.muted, s.adjustable,
+           abs(content.percent - from) > 1 {
+            var cur = from
+            let dir = content.percent > from ? 1 : -1
+            // 大きく動いたとき（ほかのアプリで一気に変えたなど）は全体で0.6秒に収める
+            let gap = min(0.1, 0.6 / Double(abs(content.percent - from)))
+            tickTimer = Timer.scheduledTimer(withTimeInterval: gap, repeats: true) { [weak self] t in
+                guard let self else { t.invalidate(); return }
+                cur += dir
+                if cur == content.percent {
+                    t.invalidate()
+                    self.tickTimer = nil
+                    self.showVolume(content)
+                } else {
+                    var c = content
+                    c.value = Float(cur) / 100
+                    self.showVolume(c)
+                }
+            }
+            return
+        }
+        showVolume(content)
+    }
+
+    private func showVolume(_ c: HUDContent) {
+        shownPercent = c.muted || !c.adjustable ? nil : c.percent
+        shownDevice = c.title
         // 確かめる用: `defaults write com.gigowat.volumehud debugLog -bool true` のときだけ、出した数字を記録する
-        if defaults.bool(forKey: "debugLog") { log("表示した音量 \(content.percent)%\(s.muted ? "（消音）" : "")") }
-        show(content)
+        if defaults.bool(forKey: "debugLog") { log("表示した音量 \(c.percent)%\(c.muted ? "（消音）" : "")") }
+        show(c)
     }
 
     private func show(_ c: HUDContent) {

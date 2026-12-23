@@ -21,16 +21,76 @@ final class AudioOutput {
     /// 機器は音量を自分の刻み（Shanling UA4 は 0.5dB）に丸めるので、0.53 と書いても 0.5248 が返る。
     /// 表示は機器の値ではなく、ねらいの値で出す。機器の値がほかから変わったら、ねらいは捨てる
     private var intended: (device: AudioObjectID, value: Float, readback: Float)?
+    /// 最後に見た機器の音量（ダイヤルの1目盛りを見分けるのに使う）
+    private var lastSeen: (device: AudioObjectID, value: Float)?
 
     init() {
         var a = Self.addr(kAudioHardwarePropertyDefaultOutputDevice, kAudioObjectPropertyScopeGlobal)
         AudioObjectAddPropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject), &a, .main) { [weak self] _, _ in
             self?.softMuteRestore = nil
             self?.intended = nil
+            self?.lastSeen = nil
+            self?.lastDial = nil
             self?.rewatch()
+            self?.remember()
             self?.onChange?()
         }
         rewatch()
+        remember()
+    }
+
+    private func remember() {
+        let dev = device()
+        if let v = readVolume(dev) { lastSeen = (dev, v) }
+    }
+
+    /// ダイヤル（ConductorD など）が前回書いた値。ダイヤルは今の音量を読まず、自分の覚えている
+    /// 1/64 刻みの値を1つずつ進めて書く（2026-12-23 実測: 下げると 0.8281→0.8125→0.7969…）。
+    /// こちらが1%に書き直すと実際の音量とは離れていくので、向きはこの値どうしで比べる
+    private var lastDial: (device: AudioObjectID, value: Float)?
+
+    /// ほかから音量が 1/64 の刻みの値に変わったら、ダイヤルやキーの細かい刻みとみて、1目盛りを 1% に置き換える。
+    /// 置き換えたら true
+    @discardableResult
+    func absorbCoarseStep(direction hid: Bool? = nil) -> Bool {
+        let dev = device()
+        guard let v = readVolume(dev) else { return false }
+        defer { remember() }
+        guard let last = lastSeen, last.device == dev, !settableVolumeElements(dev).isEmpty, readMute(dev) != true else { return false }
+        // 自分で書いた値の知らせなら何もしない
+        if let i = intended, i.device == dev, abs(v - i.readback) < 0.0005 { return false }
+        // 1/64 の刻みにのっていない変化（コントロールセンターのスライダーなど）は、そのまま表示する
+        guard abs(v * 64 - (v * 64).rounded()) < 0.02 else { lastDial = nil; return false }
+        let previousDial = lastDial
+        lastDial = (dev, v)
+        // ダイヤルの前回の値と比べて、向きと目盛りの数を読む。前回が無ければ今の音量と比べて1目盛り
+        let k: Float = 1
+        var up = v > last.value
+        if let p = previousDial, p.device == dev {
+            let n = ((v - p.value) * 64).rounded()
+            guard hid != nil || (n != 0 && abs(n) <= 4) else { return false }
+            // 速く回すと2目盛りが1回の知らせにまとまることがある（2026-12-23 実測）。
+            // 表示が必ず1つずつ進むよう、何目盛りでも1回は 1% として扱う
+            up = n > 0
+        }
+        guard abs(v - last.value) > 0.0001 else { return false }
+        // ダイヤルの信号が無いときは、ダイヤルらしい小さな動き（2目盛りまで）だけを置き換える。
+        // スライダーで 0%・50%・100% など刻みにのる値へ大きく動かしたときに、±1% へ戻さないため
+        if hid == nil, abs(v - last.value) * 64 > 2.5 { lastDial = nil; return false }
+        // ダイヤルの信号の向きがあれば、それがいちばん確か（値の比較は macOS の丸め直しで逆になることがある）
+        let fromSignal = hid != nil
+        if let hid { up = hid }
+        if UserDefaults.standard.bool(forKey: "debugLog") {
+            log(String(format: "診断: ダイヤル %.4f（前回のダイヤル %@、今の音量 %.4f）→ %@%.0f（向きは%@）", v,
+                       previousDial.map { String(format: "%.4f", $0.value) } ?? "なし", last.value, up ? "+" : "-", k, fromSignal ? "信号から" : "値から"))
+        }
+        // 動く前に表示していた値（ねらいの値があればそれ）から、目盛りの数だけ 1% ずつ動かす
+        let before = intended.flatMap { $0.device == dev && abs(last.value - $0.readback) < 0.0005 ? $0.value : nil }
+            ?? (last.value * 100).rounded() / 100
+        let target = min(max(before + (up ? k : -k) / 100, 0), 1)
+        setVolume(dev, target)
+        intended = (dev, target, readVolume(dev) ?? target)
+        return true
     }
 
     // MARK: 読み取り
@@ -79,9 +139,11 @@ final class AudioOutput {
             }
         }
         intended = (dev, target, readback)
+        lastSeen = (dev, readback)
     }
 
     func toggleMute() {
+        defer { remember() }
         let dev = device()
         if let m = readMute(dev), setMute(dev, !m) { return }
         // ミュートの項目が無い出力は、音量0で代える
